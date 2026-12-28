@@ -6,7 +6,7 @@ import { animateScene, audioDuration, Microphone, playBlob, post, speech, speech
 import { storyLanguage } from "@/lib/languages";
 import { WordClock } from "@/lib/text/wordClock";
 import type { AdventurePage } from "@/lib/db";
-import { isLikelyEcho } from "@/lib/engine/echo";
+import { isEcho, type HeardTurn } from "@/lib/engine/echo";
 import { standardArtUrl, standardVideoUrl } from "@/lib/stories/standardArt";
 import { charactersInScene, type ImageReference } from "@/lib/engine/imagePrompt";
 
@@ -64,7 +64,12 @@ export class StorySession {
   private activeNarration?: ActiveNarration;
   private abandonedPages = new WeakSet<AdventurePage>();
   private recentlySpoken = "";
-  private spokenAt = 0;
+  /** When the last narrated line stopped playing. */
+  private spokenAt = -Infinity;
+  /** The line playing right now. */
+  private speaking?: { text: string };
+  /** The microphone turn in progress. Once it counts as the child, later transcripts can't undo that. */
+  private hearing?: HeardTurn & { child: boolean };
   private snapshotting = false;
   /** Set while a closing microphone is still handing over the child's last words. */
   private lastWords?: Promise<void>;
@@ -134,7 +139,7 @@ export class StorySession {
     this.rememberLastWords(text);
   }
   private rememberLastWords(text: string) {
-    if (!text || this.closed || this.echo(text)) return;
+    if (!text || this.closed || !this.childFinished(text)) return;
     this.rememberHeardNarration();
     this.view.state = { ...addChildUtterance(this.view.state, text), ended: false };
     this.emit();
@@ -152,9 +157,9 @@ export class StorySession {
     this.emit();
     if (mic) {
       const words: Promise<void> = mic.finish().then(text => {
-        if (!text || this.closed || this.echo(text)) return;
-        if (this.canAcceptMicrophoneWords() && !this.snapshotting) void this.turn(text);
-        else this.rememberLastWords(text);
+        if (!text || this.closed) return;
+        if (!this.canAcceptMicrophoneWords() || this.snapshotting) this.rememberLastWords(text);
+        else if (this.childFinished(text)) void this.turn(text);
       }).catch(() => {}).finally(() => { if (this.lastWords === words) this.lastWords = undefined; });
       this.lastWords = words;
     }
@@ -235,10 +240,11 @@ export class StorySession {
   }
   private async startMicrophone(wasAwaitingChild: boolean, resumed = false) {
     const mic = this.mic = new Microphone(storyLanguage(this.view.state.story));
+    this.hearing = undefined;
     try {
       await mic.start(
-        text => { if (!this.closed && this.mic === mic && !this.echo(text)) { this.stopTurn(); this.view.status = "I’m listening…"; this.emit(); } },
-        text => { if (this.mic === mic && !this.echo(text)) void this.turn(text); },
+        text => { if (!this.closed && this.mic === mic && this.isChild(text)) { this.stopTurn(); this.view.status = "I’m listening…"; this.emit(); } },
+        text => { if (this.mic === mic && this.childFinished(text)) void this.turn(text); },
         error => { if (this.mic !== mic) return; mic.stop(); this.mic = undefined; this.view.error = error; this.view.listening = false; this.view.micPaused = true; this.emit(); },
       );
       if (this.mic === mic && !this.closed) {
@@ -276,7 +282,23 @@ export class StorySession {
     this.view.reading = undefined;
     this.emit();
   }
-  private echo(text: string) { return Date.now() - this.spokenAt < 15000 && isLikelyEcho(text, this.recentlySpoken); }
+  private isChild(text: string, final = false) {
+    const turn = this.hearing ??= { duringNarration: !!this.speaking, sinceNarration: Date.now() - this.spokenAt, child: false };
+    turn.child ||= !isEcho(text, this.recentlySpoken, turn, final);
+    return turn.child;
+  }
+  /** Judges the final transcript of a turn, then starts afresh for the next one. */
+  private childFinished(text: string) {
+    const child = this.isChild(text, true);
+    this.hearing = undefined;
+    return child;
+  }
+  private async speak(text: string, play: () => Promise<void>) {
+    const line = this.speaking = { text };
+    this.recentlySpoken = text;
+    try { await play(); }
+    finally { if (this.speaking === line) { this.speaking = undefined; this.spokenAt = Date.now(); } }
+  }
   private async narrate(page: AdventurePage, controller: AbortController, current: () => boolean) {
     const loads = page.segments.map((s,i) => page.audio[i] ? Promise.resolve(page.audio[i]) : speech(s.text, s.voice, controller.signal, "story", s.mood));
     loads.forEach(p => { void p.catch(() => {}); });
@@ -284,12 +306,10 @@ export class StorySession {
       const blob = await loads[i];
       if (!current()) return;
       page.audio[i] = blob;
-      this.recentlySpoken = page.segments[i].text; this.spokenAt = Date.now() + page.segments[i].text.length * 90;
       this.view.status = `${page.segments[i].speakerName} is speaking`; this.emit();
-      try { await playBlob(blob, controller.signal, this.follow(page, i, blob)); }
+      try { await this.speak(page.segments[i].text, () => playBlob(blob, controller.signal, this.follow(page, i, blob))); }
       finally { this.stopFollowing(page, i); }
       if (current() && this.activeNarration?.page === page) this.activeNarration.heardCount = Math.max(this.activeNarration.heardCount, i + 1);
-      this.spokenAt = Date.now();
     }
   }
   async turn(text?: string) {
@@ -348,14 +368,12 @@ export class StorySession {
           playback = playback.then(async () => {
             if (!current()) return;
             const segment = page.segments[i];
-            this.recentlySpoken = segment.text; this.spokenAt = Date.now() + segment.text.length * 90;
             this.view.status = `${segment.speakerName} is speaking`; this.emit();
-            try { await resource.play(this.follow(page, i, resource.blob)); }
+            try { await this.speak(segment.text, () => resource.play(this.follow(page, i, resource.blob))); }
             finally { this.stopFollowing(page, i); }
             if (!current()) return;
             active.heardCount = Math.max(active.heardCount, i + 1);
             page.audio[i] = await resource.blob;
-            this.spokenAt = Date.now();
           });
           void playback.catch(() => {});
         }

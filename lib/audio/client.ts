@@ -230,10 +230,12 @@ export class Microphone {
         if (msg.type !== "TurnInfo") return;
         const text = msg.transcript?.trim() ?? "";
         if (msg.event === "EndOfTurn") {
-          if (this.draining && (text || this.turnText)) this.finalDuringDrain = text || this.turnText;
+          // An empty final transcript would otherwise lose words that already stopped the story.
+          const words = text || this.turnText;
+          if (this.draining && words) this.finalDuringDrain = words;
           this.inTurn = false; this.turnText = "";
           if (this.ending) this.ending(text);
-          else if (text && !this.draining) onFinal(text);
+          else if (words && !this.draining) onFinal(words);
           return;
         }
         this.inTurn = true;
