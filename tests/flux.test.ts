@@ -99,6 +99,9 @@ describe("Flux microphone", () => {
     expect(final).toHaveBeenCalledExactlyOnceWith("Give the tortoise roller skates.");
     socket.message({ type: "TurnInfo", event: "EndOfTurn", transcript: "" });
     expect(final).toHaveBeenCalledOnce();
+    socket.message({ type: "TurnInfo", event: "Update", transcript: "And a helmet" });
+    socket.message({ type: "TurnInfo", event: "EndOfTurn", transcript: "" });
+    expect(final).toHaveBeenLastCalledWith("And a helmet");
     mic.stop();
     expect(socket.send).toHaveBeenCalledWith(JSON.stringify({ type: "CloseStream" }));
     expect(stopTrack).toHaveBeenCalledOnce();

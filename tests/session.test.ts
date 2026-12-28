@@ -139,6 +139,103 @@ describe("session lifecycle", () => {
     expect(s.view.state.log.some(entry => entry.kind === "child" && entry.text === "Once upon a time.")).toBe(false);
     s.close();
   });
+  describe("answers that reuse the story's words", () => {
+    const question = "Who will win the race, the tortoise or the hare?";
+    const askQuestion = async () => {
+      const segments = [{ speaker: "narrator", text: question }];
+      mocks.streamTurn.mockImplementationOnce(async (_state, _signal, onSegment) => { segments.forEach(onSegment); return { ...reply, segments }; });
+      const s = new StorySession(story, () => {});
+      await s.mode("play");
+      const [onInterim, onFinal] = mocks.micStart.mock.calls[0] as ((text: string) => void)[];
+      return { s, onInterim, onFinal };
+    };
+    const childLines = (s: StorySession) => s.view.state.log.filter(entry => entry.kind === "child").map(entry => entry.text);
+
+    it("accepts an answer picked from the question", async () => {
+      const { s, onInterim, onFinal } = await askQuestion();
+      await s.turn();
+      await vi.advanceTimersByTimeAsync(2000);
+      onInterim("The tortoise");
+      expect(s.view.status).toBe("I’m listening…");
+      onFinal("The tortoise!");
+      expect(childLines(s)).toEqual(["The tortoise!"]);
+      s.close();
+    });
+    it("accepts a short answer given straight after the question", async () => {
+      const { s, onInterim, onFinal } = await askQuestion();
+      await s.turn();
+      await vi.advanceTimersByTimeAsync(300);
+      onInterim("The hare");
+      onFinal("The hare!");
+      expect(childLines(s)).toEqual(["The hare!"]);
+      s.close();
+    });
+    it("lets a child repeat a whole line back", async () => {
+      const { s, onInterim, onFinal } = await askQuestion();
+      await s.turn();
+      await vi.advanceTimersByTimeAsync(2500);
+      onInterim("Who will win the race");
+      onFinal(question);
+      expect(childLines(s)).toEqual([question]);
+      s.close();
+    });
+    it("keeps a turn it already accepted when the final transcript drops a filler word", async () => {
+      const { s, onInterim, onFinal } = await askQuestion();
+      await s.turn();
+      await vi.advanceTimersByTimeAsync(2000);
+      onInterim("Um the tortoise");
+      expect(s.view.status).toBe("I’m listening…");
+      onFinal("The tortoise.");
+      expect(childLines(s)).toEqual(["The tortoise."]);
+      s.close();
+    });
+    it("still ignores narration heard while it played, even when its transcript ends late", async () => {
+      const { s, onInterim, onFinal } = await askQuestion();
+      let finishPlayback!: () => void;
+      mocks.playBlob.mockImplementationOnce(() => new Promise<void>(resolve => { finishPlayback = resolve; }));
+      const opening = s.turn();
+      await vi.waitFor(() => expect(mocks.playBlob).toHaveBeenCalledOnce());
+      onInterim("Who will win the race");
+      finishPlayback();
+      await opening;
+      await vi.advanceTimersByTimeAsync(3000);
+      onFinal("Who will win the race the tortoise or the hare");
+      expect(childLines(s)).toEqual([]);
+      expect(s.view.status).toBe("What happens next? Tell me!");
+      s.close();
+    });
+    it("ignores a long run of narration first transcribed just after it ends", async () => {
+      const { s, onInterim, onFinal } = await askQuestion();
+      await s.turn();
+      await vi.advanceTimersByTimeAsync(400);
+      onInterim("the race the tortoise or the hare");
+      await vi.advanceTimersByTimeAsync(3000);
+      onFinal("the race the tortoise or the hare");
+      expect(childLines(s)).toEqual([]);
+      s.close();
+    });
+    it("waits for the final transcript when echo starts with just a few words", async () => {
+      const { s, onInterim, onFinal } = await askQuestion();
+      await s.turn();
+      await vi.advanceTimersByTimeAsync(400);
+      onInterim("the race");
+      expect(s.view.status).toBe("What happens next? Tell me!");
+      onFinal("the race the tortoise or the hare");
+      expect(childLines(s)).toEqual([]);
+      s.close();
+    });
+    it("judges the next turn afresh after ignoring an echo", async () => {
+      const { s, onInterim, onFinal } = await askQuestion();
+      await s.turn();
+      onInterim("the race the tortoise or the hare");
+      onFinal("the race the tortoise or the hare");
+      await vi.advanceTimersByTimeAsync(3000);
+      onInterim("The hare");
+      onFinal("The hare");
+      expect(childLines(s)).toEqual(["The hare"]);
+      s.close();
+    });
+  });
   it("discards the prepared page when a child answers just before the timeout", async () => {
     const s = new StorySession(story, () => {});
     await s.mode("play");
